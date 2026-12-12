@@ -39,7 +39,7 @@ except ImportError:
     psutil = None
 
 APP_NAME = "VNC AutoTyper"
-VERSION = "2.0"
+VERSION = "2.1"
 IS_WIN = sys.platform == "win32"
 
 # ----------------------------------------------------------------------------- paths
@@ -356,88 +356,119 @@ class HotkeyManager(threading.Thread):
 
 
 # ----------------------------------------------------------------------------- IME manager
-KNOWN_IME = {
-    "unikeynt.exe": "UniKey", "unikey.exe": "UniKey", "unikey64.exe": "UniKey",
-    "evkey64.exe": "EVKey", "evkey32.exe": "EVKey", "evkey.exe": "EVKey",
-    "openkey64.exe": "OpenKey", "openkey32.exe": "OpenKey", "openkey.exe": "OpenKey",
-    "gotiengviet.exe": "GoTiengViet", "vietkey.exe": "Vietkey", "vietkey2007.exe": "Vietkey",
-}
+IME_PREFIXES = (("unikey", "UniKey"), ("evkey", "EVKey"), ("openkey", "OpenKey"),
+                ("gotiengviet", "GoTiengViet"), ("vietkey", "Vietkey"))
+
+
+def ime_label(proc_name):
+    """'UniKeyNT.exe', 'unikey43RC5-win64.exe', 'EVKey64.exe'… -> tên bộ gõ, hoặc None."""
+    n = (proc_name or "").lower()
+    if not n.endswith(".exe"):
+        return None
+    for pre, label in IME_PREFIXES:
+        if n.startswith(pre):
+            return label
+    return None
 
 
 class ImeManager:
-    """Tạm đóng bộ gõ tiếng Việt rồi mở lại đúng đường dẫn/tham số cũ."""
+    """Tạm đóng bộ gõ tiếng Việt rồi mở lại đúng đường dẫn/tham số cũ.
+
+    • Bật lại TRỄ (mặc định 2.5 s) và huỷ nếu có lượt gõ mới -> không còn cảnh
+      bộ gõ vừa được mở lại thì lượt gõ kế tiếp đã bắt đầu (UniKey bật lên giữa chừng).
+    • Thread-safe: worker, watchdog và timer cùng gọi được.
+    """
 
     def __init__(self):
         self.available = IS_WIN and psutil is not None
         self.suspended = []
+        self.lock = threading.RLock()
+        self._timer = None
 
     def running(self):
         if not self.available:
             return []
         out = []
         for p in psutil.process_iter(["name"]):
-            n = (p.info.get("name") or "").lower()
-            if n in KNOWN_IME:
+            if ime_label(p.info.get("name")) and p.pid != os.getpid():
                 out.append(p)
         return out
 
     def running_names(self):
-        return sorted({KNOWN_IME[(p.info.get("name") or "").lower()] for p in self.running()})
+        return sorted({ime_label(p.info.get("name")) for p in self.running()})
+
+    def cancel_restore(self):
+        with self.lock:
+            if self._timer:
+                self._timer.cancel()
+                self._timer = None
+
+    def schedule_restore(self, delay=2.5):
+        with self.lock:
+            self.cancel_restore()
+            if self.suspended:
+                self._timer = threading.Timer(delay, self.restore)
+                self._timer.daemon = True
+                self._timer.start()
 
     def suspend(self):
-        """Trả về danh sách tên không tắt được (do quyền)."""
-        denied = []
-        for p in self.running():
-            try:
-                exe = p.exe()
-            except Exception:
-                exe = None
-            try:
-                cmd = p.cmdline() or ([exe] if exe else [])
-            except Exception:
-                cmd = [exe] if exe else []
-            try:
-                cwd = p.cwd()
-            except Exception:
-                cwd = os.path.dirname(exe) if exe else None
-            name = KNOWN_IME.get(p.name().lower(), p.name())
-            try:
-                p.terminate()
+        """Đóng mọi bộ gõ đang chạy. Trả về danh sách tên không tắt được (do quyền)."""
+        with self.lock:
+            self.cancel_restore()
+            denied = []
+            for p in self.running():
                 try:
-                    p.wait(2)
-                except psutil.TimeoutExpired:
+                    exe = p.exe()
+                except Exception:
+                    exe = None
+                try:
+                    cmd = p.cmdline() or ([exe] if exe else [])
+                except Exception:
+                    cmd = [exe] if exe else []
+                try:
+                    cwd = p.cwd()
+                except Exception:
+                    cwd = os.path.dirname(exe) if exe else None
+                name = ime_label(p.info.get("name")) or "bộ gõ"
+                try:
                     p.kill()
-            except psutil.NoSuchProcess:
-                pass
-            except psutil.AccessDenied:
-                denied.append(name)
-                continue
-            if exe:
-                self.suspended.append({"name": name, "exe": exe, "cmd": cmd, "cwd": cwd})
-        save_json(IME_STATE_FILE, self.suspended)
-        return denied
+                    try:
+                        p.wait(2)
+                    except psutil.TimeoutExpired:
+                        pass
+                except psutil.NoSuchProcess:
+                    pass
+                except psutil.AccessDenied:
+                    denied.append(name)
+                    continue
+                if exe and not any(it["exe"].lower() == exe.lower() for it in self.suspended):
+                    self.suspended.append({"name": name, "exe": exe, "cmd": cmd, "cwd": cwd})
+            save_json(IME_STATE_FILE, self.suspended)
+            return denied
 
     def restore(self):
-        names = []
-        running = {(p.info.get("name") or "").lower() for p in self.running()}
-        for it in self.suspended:
-            if os.path.basename(it["exe"]).lower() in running:
-                continue
+        with self.lock:
+            self._timer = None
+            names = []
+            running = {(p.info.get("name") or "").lower() for p in self.running()}
+            for it in self.suspended:
+                if os.path.basename(it["exe"]).lower() in running:
+                    continue
+                try:
+                    subprocess.Popen(it["cmd"] or [it["exe"]], cwd=it["cwd"] or None,
+                                     creationflags=0x00000008 | 0x00000200, close_fds=True)
+                except OSError as e:
+                    if getattr(e, "winerror", None) == 740:      # cần quyền admin -> UAC
+                        win.shell_run(it["exe"], subprocess.list2cmdline(it["cmd"][1:]), it["cwd"], "runas")
+                    else:
+                        win.shell_run(it["exe"], "", it["cwd"])
+                names.append(it["name"])
+            self.suspended = []
             try:
-                subprocess.Popen(it["cmd"] or [it["exe"]], cwd=it["cwd"] or None,
-                                 creationflags=0x00000008 | 0x00000200, close_fds=True)
-            except OSError as e:
-                if getattr(e, "winerror", None) == 740:      # cần quyền admin -> UAC
-                    win.shell_run(it["exe"], subprocess.list2cmdline(it["cmd"][1:]), it["cwd"], "runas")
-                else:
-                    win.shell_run(it["exe"], "", it["cwd"])
-            names.append(it["name"])
-        self.suspended = []
-        try:
-            os.remove(IME_STATE_FILE)
-        except OSError:
-            pass
-        return names
+                os.remove(IME_STATE_FILE)
+            except OSError:
+                pass
+            return names
 
     def recover_after_crash(self):
         data = load_json(IME_STATE_FILE, [])
@@ -1016,7 +1047,10 @@ class App(ctk.CTk):
         if not (self.worker and self.worker.is_alive()):
             if self.ime.available:
                 names = self.ime.running_names()
-                if names and self.cfg["auto_ime"]:
+                if self.ime.suspended and not names:
+                    sn = ", ".join(sorted({it["name"] for it in self.ime.suspended}))
+                    self.ime_chip.configure(text=f"● {sn}: sẽ bật lại sau giây lát", text_color=WARN)
+                elif names and self.cfg["auto_ime"]:
                     self.ime_chip.configure(text=f"● {', '.join(names)}: tự tắt khi gõ", text_color=WARN)
                 elif names:
                     self.ime_chip.configure(text=f"● {', '.join(names)} đang bật!", text_color=ERR)
@@ -1152,19 +1186,25 @@ class App(ctk.CTk):
 
     def _worker(self, text, target, opt, from_hotkey):
         total, typed, reason, err = len(text), 0, "done", ""
-        ime_off = caps_off = esc_reg = timer = False
+        ime_off = caps_off = esc_reg = timer = use_ime = False
+        ime_lines, ime_fail = [], []
+        w_stop, w_busy = threading.Event(), threading.Event()
+        watcher = None
         st = lambda m, lv="run": self.post(self._status, m, lv)
         try:
             # 1) tạm tắt bộ gõ
-            if opt["auto_ime"] and self.ime.available and self.ime.running():
-                st("Đang tạm tắt bộ gõ tiếng Việt…")
-                denied = self.ime.suspend()
+            use_ime = opt["auto_ime"] and self.ime.available
+            if use_ime:
+                self.ime.cancel_restore()          # lượt trước chưa kịp bật lại -> giữ tắt luôn
+                if self.ime.running():
+                    st("Đang tạm tắt bộ gõ tiếng Việt…")
+                    denied = self.ime.suspend()
+                    if denied:
+                        self.post(self._ime_denied, denied)
+                        reason = "silent"
+                        return
+                    time.sleep(0.3)
                 ime_off = bool(self.ime.suspended)
-                if denied:
-                    self.post(self._ime_denied, denied)
-                    reason = "silent"
-                    return
-                time.sleep(0.3)
             # 2) xác định cửa sổ đích
             if target:
                 if not win.is_window(target):
@@ -1201,10 +1241,31 @@ class App(ctk.CTk):
             st(f"Đang gõ vào: {tt if len(tt) <= 34 else tt[:33] + '…'}")
             cd, ld = opt["char_ms"] / 1000, opt["line_ms"] / 1000
             cache, t0, last_ui = {}, time.time(), 0
+            if use_ime:
+                watcher = threading.Thread(target=self._ime_watchdog, args=(w_stop, w_busy, ime_fail),
+                                           daemon=True)
+                watcher.start()
             for i, ch in enumerate(text):
                 if self.stop_evt.is_set():
                     reason = self.stop_reason or "user"
                     break
+                if w_busy.is_set() or ime_fail:
+                    # Bộ gõ vừa bật lại giữa chừng -> dừng gõ ngay, chờ watchdog tắt nó
+                    line = text.count("\n", 0, i) + 1
+                    if line not in ime_lines:
+                        ime_lines.append(line)
+                    st(f"Bộ gõ tự bật lại (dòng {line}) — đang tắt lại…", "warn")
+                    t_wait = time.time() + 5
+                    while (w_busy.is_set() and not ime_fail and not self.stop_evt.is_set()
+                           and time.time() < t_wait):
+                        time.sleep(0.02)
+                    if ime_fail:
+                        reason = "ime"
+                        break
+                    if win.foreground() != target:      # hộp thoại UniKey có thể đã giành focus
+                        win.activate(target)
+                        time.sleep(0.15)
+                    st(f"Đang gõ vào: {tt if len(tt) <= 34 else tt[:33] + '…'}")
                 if win.cursor_in_corner():
                     reason = "corner"
                     break
@@ -1225,16 +1286,33 @@ class App(ctk.CTk):
         except Exception as e:
             reason, err = "error", str(e)
         finally:
+            w_stop.set()
+            if watcher:
+                watcher.join(timeout=1)
             if timer:
                 win.hi_res_timer(False)
             if caps_off:
                 win.tap(VK_CAPITAL)
             if esc_reg:
                 self.hotkeys.unregister(HK_ESC)
-            if ime_off:
-                time.sleep(0.15)
-                self.ime.restore()
-            self.post(self._on_finish, reason, text, typed, target, err)
+            if ime_off or self.ime.suspended:
+                self.ime.schedule_restore(2.5)     # bật lại trễ; lượt gõ mới sẽ huỷ
+            self.post(self._on_finish, reason, text, typed, target, err, ime_lines, ime_fail)
+
+    def _ime_watchdog(self, stop, busy, fail):
+        """Chạy song song khi đang gõ: thấy bộ gõ xuất hiện lại là báo dừng & tắt ngay."""
+        while not stop.wait(0.025):
+            try:
+                if self.ime.running():
+                    busy.set()
+                    denied = self.ime.suspend()
+                    if denied:
+                        fail.extend(denied)
+                        return
+                    time.sleep(0.35)               # chờ hook bàn phím của nó gỡ hẳn
+                    busy.clear()
+            except Exception:
+                busy.clear()
 
     def _on_progress(self, typed, total, elapsed):
         self.progress.set(typed / total if total else 0)
@@ -1242,7 +1320,7 @@ class App(ctk.CTk):
         eta = (total - typed) / cps if cps else 0
         self.stats.configure(text=f"{typed:,}/{total:,}  ·  {cps:,.0f} ký tự/s  ·  còn ~{eta:,.0f}s")
 
-    def _on_finish(self, reason, text, typed, target, err):
+    def _on_finish(self, reason, text, typed, target, err, ime_lines=(), ime_fail=()):
         total = len(text)
         if reason == "done":
             self.resume = None
@@ -1252,6 +1330,10 @@ class App(ctk.CTk):
             self.resume = None
             self._status("Lỗi — đã dừng.", "err")
             messagebox.showerror(APP_NAME, err)
+        elif reason == "ime":
+            self.resume = (text[typed:], target) if typed < total else None
+            self._status(f"Đã dừng tại {typed:,}/{total:,}: {', '.join(ime_fail)} bật lại với quyền Admin.", "err")
+            self.after(100, lambda: self._ime_denied(list(ime_fail)))
         elif reason == "silent":
             self.resume = None
             self._status("Đã huỷ.", "warn")
@@ -1265,6 +1347,12 @@ class App(ctk.CTk):
                 self.resume = None
                 self._status(f"Đã dừng ({why}).", "warn")
         self._set_running(False)
+        if ime_lines and reason != "ime":
+            ls = ", ".join(str(l) for l in ime_lines[:10])
+            self.after(150, lambda: messagebox.showwarning(
+                APP_NAME, f"Bộ gõ tiếng Việt đã tự bật lại khi đang gõ (dòng {ls}).\n\n"
+                          "App đã dừng ngay, tắt nó lại rồi gõ tiếp, nhưng vài ký tự ở dòng này "
+                          "có thể đã bị đổi — hãy kiểm tra lại trên server."))
 
     def _ime_denied(self, names):
         if messagebox.askyesno(APP_NAME, f"Không tạm tắt được {', '.join(names)} vì nó đang chạy với quyền Admin.\n\n"
@@ -1277,6 +1365,7 @@ class App(ctk.CTk):
         if self.worker and self.worker.is_alive():
             self.stop("user")
             self.worker.join(timeout=3)
+        self.ime.cancel_restore()
         if self.ime.suspended:
             self.ime.restore()
         if self.hotkeys:
@@ -1289,5 +1378,26 @@ class App(ctk.CTk):
         self.destroy()
 
 
+def single_instance():
+    """Chỉ cho chạy 1 bản: mở bản thứ 2 sẽ đưa cửa sổ cũ lên trước rồi thoát.
+    (2 bản cùng chạy có thể bật lại bộ gõ giữa lúc bản kia đang gõ.)"""
+    if not IS_WIN:
+        return True
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    single_instance.handle = k32.CreateMutexW(None, False, "Local\\VNCAutoTyper_SingleInstance")
+    if ctypes.get_last_error() != 183:          # ERROR_ALREADY_EXISTS
+        return True
+    u = ctypes.WinDLL("user32")
+    u.FindWindowW.restype = ctypes.c_void_p
+    u.FindWindowW.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p)
+    h = u.FindWindowW(None, APP_NAME)
+    if h:
+        u.ShowWindow(ctypes.c_void_p(h), 9)
+        u.SetForegroundWindow(ctypes.c_void_p(h))
+    return False
+
+
 if __name__ == "__main__":
-    App().mainloop()
+    if single_instance():
+        App().mainloop()

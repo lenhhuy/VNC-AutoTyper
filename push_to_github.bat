@@ -13,15 +13,17 @@ if not exist ".git" git init -b main
 git config user.name >nul 2>&1 || git config user.name "lenhhuy"
 git config user.email >nul 2>&1 || git config user.email "lenhhuy@users.noreply.github.com"
 git add -A
-git diff --cached --quiet || git commit -m "VNC AutoTyper v2.0"
-git remote remove origin >nul 2>&1
-git remote add origin https://github.com/lenhhuy/VNC-AutoTyper.git
+for /f "tokens=2 delims==" %%V in ('findstr /b /c:"VERSION = " vnc_autotyper.py') do set "VER=%%V"
+set "VER=%VER: =%"
+set "VER=%VER:"=%"
+echo Phien ban: v%VER%
+git diff --cached --quiet || git commit -m "VNC AutoTyper v%VER%"
+git remote get-url origin >nul 2>&1 || git remote add origin https://github.com/lenhhuy/VNC-AutoTyper.git
 echo Dang day code len GitHub (co the hien cua so dang nhap GitHub)...
 git push -u origin main || goto :err
-git tag -f v2.0
-git push -f origin v2.0 || goto :err
+git rev-parse -q --verify "refs/tags/v%VER%" >nul && (echo Tag v%VER% da co, bo qua tao Release moi.) || (git tag v%VER% & git push origin v%VER% || goto :err)
 echo.
-echo XONG! GitHub dang build file .exe, khoang 3-5 phut sau xem tai:
+echo XONG! GitHub dang build file .exe v%VER%, khoang 3-5 phut sau xem tai:
 echo   https://github.com/lenhhuy/VNC-AutoTyper/releases
 start "" https://github.com/lenhhuy/VNC-AutoTyper/actions
 pause

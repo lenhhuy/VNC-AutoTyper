@@ -77,6 +77,16 @@ git tag v2.0
 git push origin v2.0
 ```
 
+## Nhật ký thay đổi
+
+**v2.1**
+- Sửa lỗi UniKey tự bật lên giữa lúc gõ làm sai ký tự: bộ gõ được bật lại trễ 2.5 s và không bật lại nếu có lượt gõ mới ngay sau.
+- Thêm watchdog theo dõi suốt lúc gõ: nếu bộ gõ xuất hiện lại thì dừng ngay, tắt nó đi rồi gõ tiếp, và báo dòng cần kiểm tra.
+- Nhận diện được cả bộ gõ có tên file lạ (vd. `unikey43RC5-win64.exe`).
+- Chỉ cho chạy 1 cửa sổ AutoTyper cùng lúc.
+
+**v2.0**: giao diện mới, tự tắt bộ gõ, chọn cửa sổ đích, phím tắt toàn cục, ghim cửa sổ, build `.exe` bằng GitHub Actions.
+
 ## Giấy phép
 
 [MIT](LICENSE) © lenhhuy
