@@ -39,7 +39,7 @@ except ImportError:
     psutil = None
 
 APP_NAME = "VNC AutoTyper"
-VERSION = "2.1"
+VERSION = "2.2"
 IS_WIN = sys.platform == "win32"
 
 # ----------------------------------------------------------------------------- paths
@@ -159,14 +159,24 @@ class Win:
         u.SendInput.argtypes = (wt.UINT, ctypes.c_void_p, ctypes.c_int)
         u.VkKeyScanW.argtypes = (wt.WCHAR,)
         u.VkKeyScanW.restype = ctypes.c_short
+        u.VkKeyScanExW.argtypes = (wt.WCHAR, ctypes.c_void_p)
+        u.VkKeyScanExW.restype = ctypes.c_short
         u.MapVirtualKeyW.argtypes = (wt.UINT, wt.UINT)
+        u.MapVirtualKeyExW.argtypes = (wt.UINT, wt.UINT, ctypes.c_void_p)
+        u.LoadKeyboardLayoutW.argtypes = (wt.LPCWSTR, wt.UINT)
+        u.LoadKeyboardLayoutW.restype = ctypes.c_void_p
+        u.GetKeyboardLayout.argtypes = (wt.DWORD,)
+        u.GetKeyboardLayout.restype = ctypes.c_void_p
+        u.ActivateKeyboardLayout.argtypes = (ctypes.c_void_p, wt.UINT)
+        u.ActivateKeyboardLayout.restype = ctypes.c_void_p
+        u.PostMessageW.argtypes = (ctypes.c_void_p, wt.UINT, wt.WPARAM, ctypes.c_void_p)
         u.GetForegroundWindow.restype = HWND
         for fn in ("SetForegroundWindow", "IsIconic", "IsWindow", "IsWindowVisible",
                    "GetWindowTextLengthW", "BringWindowToTop"):
             getattr(u, fn).argtypes = (HWND,)
         u.ShowWindow.argtypes = (HWND, ctypes.c_int)
         u.GetWindowTextW.argtypes = (HWND, wt.LPWSTR, ctypes.c_int)
-        u.GetWindowThreadProcessId.argtypes = (HWND, ctypes.POINTER(wt.DWORD))
+        u.GetWindowThreadProcessId.argtypes = (HWND, ctypes.c_void_p)
         u.GetWindow.argtypes = (HWND, wt.UINT)
         u.GetWindow.restype = HWND
         u.EnumWindows.argtypes = (self.WNDENUMPROC, wt.LPARAM)
@@ -180,12 +190,18 @@ class Win:
         self.shell32.ShellExecuteW.argtypes = (HWND, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, ctypes.c_int)
         self.shell32.ShellExecuteW.restype = ctypes.c_void_p
         self.pid = os.getpid()
+        try:
+            self.us_hkl = u.LoadKeyboardLayoutW("00000409", 0)   # English (US)
+        except Exception:
+            self.us_hkl = None
 
     # ---- keyboard
     def _ki(self, vk, up):
         i = self.INPUT()
         i.type = 1
-        i.ki = self.KEYBDINPUT(vk, self.user32.MapVirtualKeyW(vk, 0), 0x2 if up else 0, 0, 0)
+        scan = (self.user32.MapVirtualKeyExW(vk, 0, self.us_hkl) if self.us_hkl
+                else self.user32.MapVirtualKeyW(vk, 0))
+        i.ki = self.KEYBDINPUT(vk, scan, 0x2 if up else 0, 0, 0)
         return i
 
     def send(self, seq):
@@ -197,7 +213,7 @@ class Win:
             return [(VK_RETURN, False), (VK_RETURN, True)]
         if ch == "\t":
             return [(VK_TAB, False), (VK_TAB, True)]
-        r = self.user32.VkKeyScanW(ch)
+        r = self.user32.VkKeyScanExW(ch, self.us_hkl) if self.us_hkl else self.user32.VkKeyScanW(ch)
         if r == -1:
             return None
         vk, sh = r & 0xFF, (r >> 8) & 0xFF
@@ -205,6 +221,21 @@ class Win:
             return None
         mods = [m for bit, m in ((1, VK_SHIFT), (2, VK_CONTROL), (4, VK_MENU)) if sh & bit]
         return [(m, False) for m in mods] + [(vk, False), (vk, True)] + [(m, True) for m in reversed(mods)]
+
+    # ---- keyboard layout (chặn bộ gõ Telex có sẵn của Windows / layout Vietnamese)
+    def get_layout(self, h):
+        return self.user32.GetKeyboardLayout(self.user32.GetWindowThreadProcessId(h, None)) or 0
+
+    def set_layout(self, h, hkl):
+        if h and hkl:
+            self.user32.PostMessageW(h, 0x0050, 0, hkl)          # WM_INPUTLANGCHANGEREQUEST
+
+    def own_layout(self, hkl=None):
+        """Đổi layout của thread hiện tại (thread giao diện). Trả về layout cũ."""
+        old = self.user32.GetKeyboardLayout(0)
+        if hkl:
+            self.user32.ActivateKeyboardLayout(hkl, 0)
+        return old
 
     def tap(self, vk):
         self.send([(vk, False), (vk, True)])
@@ -384,6 +415,7 @@ class ImeManager:
         self.suspended = []
         self.lock = threading.RLock()
         self._timer = None
+        self.manual_hold = False        # người dùng bấm "Tắt bộ gõ" -> giữ tắt tới khi bấm "Bật lại"
 
     def running(self):
         if not self.available:
@@ -449,6 +481,7 @@ class ImeManager:
     def restore(self):
         with self.lock:
             self._timer = None
+            self.manual_hold = False
             names = []
             running = {(p.info.get("name") or "").lower() for p in self.running()}
             for it in self.suspended:
@@ -482,11 +515,17 @@ class ImeManager:
 DEFAULTS = {
     "char_ms": 8, "line_ms": 80, "countdown": 3, "preset": "Vừa",
     "smart_ascii": True, "strip_indent": False, "tab_spaces": False, "trailing_enter": False,
-    "auto_ime": True, "auto_caps": True, "focus_guard": True,
+    "auto_ime": True, "ime_mode": "auto", "auto_caps": True, "focus_guard": True,
     "hotkey_enabled": True, "hotkey": "Ctrl+Alt+V",
     "theme": "Dark", "last_target": "", "geometry": "1220x740", "pinned": False,
 }
 PRESETS = {"Nhanh": (3, 40), "Vừa": (8, 80), "An toàn": (20, 250)}
+IME_MODES = {"Tự động": "auto", "Thủ công": "manual", "Bỏ qua": "off"}
+IME_MODE_HELP = {
+    "auto": "Tự tắt bộ gõ khi gõ, gõ xong tự bật lại.",
+    "manual": "Bạn tự bấm Tắt / Bật lại. App chỉ kiểm tra,\nphím còn bị đổi thì không gõ.",
+    "off": "Không đụng tới bộ gõ, không kiểm tra.\n(Chỉ dùng khi chắc chắn bộ gõ đang ở chế độ E.)",
+}
 COUNTDOWN_LABEL = "⏱  Đếm ngược — tự click vào cửa sổ"
 
 ACCENT = ("#2563eb", "#3b82f6")
@@ -499,7 +538,12 @@ SIDEBAR = ("#e9ebef", "#141518")
 class App(ctk.CTk):
     def __init__(self):
         cfg = load_json(CFG_FILE, {})
-        self.cfg = {**DEFAULTS, **(cfg if isinstance(cfg, dict) else {})}
+        cfg = cfg if isinstance(cfg, dict) else {}
+        self.cfg = {**DEFAULTS, **cfg}
+        if "ime_mode" not in cfg:                               # cấu hình từ bản cũ
+            self.cfg["ime_mode"] = "auto" if cfg.get("auto_ime", True) else "off"
+        if self.cfg["ime_mode"] not in IME_MODES.values():
+            self.cfg["ime_mode"] = "auto"
         ctk.set_appearance_mode(self.cfg["theme"])
         ctk.set_default_color_theme("blue")
         super().__init__(fg_color=PANEL)
@@ -685,6 +729,28 @@ class App(ctk.CTk):
             ctk.CTkLabel(c, text=title, font=self.f_h, anchor="w").pack(fill="x", padx=14, pady=(12, 6))
             return c
 
+        c = card("⌨  Bộ gõ tiếng Việt (UniKey/EVKey…)")
+        self.ime_mode = ctk.CTkSegmentedButton(c, values=list(IME_MODES), font=self.f_s,
+                                               command=self._set_ime_mode)
+        self.ime_mode.set(next(k for k, v in IME_MODES.items() if v == self.cfg["ime_mode"]))
+        self.ime_mode.pack(fill="x", padx=14, pady=(0, 4))
+        self.ime_help = ctk.CTkLabel(c, text=IME_MODE_HELP[self.cfg["ime_mode"]], font=self.f_s,
+                                     text_color=MUTED, justify="left", anchor="w")
+        self.ime_help.pack(fill="x", padx=14, pady=(0, 6))
+        row = ctk.CTkFrame(c, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(0, 4))
+        row.grid_columnconfigure((0, 1), weight=1)
+        ob = dict(height=30, font=self.f_s, corner_radius=8)
+        self.btn_ime_off = ctk.CTkButton(row, text="⏻  Tắt bộ gõ", fg_color="#c0392b", hover_color="#a93226",
+                                         command=self._manual_ime_off, **ob)
+        self.btn_ime_off.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.btn_ime_on = ctk.CTkButton(row, text="↺  Bật lại", fg_color=OK, hover_color="#1b8458",
+                                        state="disabled", command=self._manual_ime_on, **ob)
+        self.btn_ime_on.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        ctk.CTkButton(c, text="🔍  Kiểm tra bộ gõ", height=30, font=self.f_s, fg_color="transparent",
+                      border_width=1, border_color=("gray70", "gray30"), text_color=("gray15", "gray90"),
+                      hover_color=("gray88", "gray25"), command=self._check_ime).pack(fill="x", padx=14, pady=(4, 14))
+
         c = card("⚡  Tốc độ gõ")
         self.preset = ctk.CTkSegmentedButton(c, values=list(PRESETS) + ["Tuỳ chỉnh"],
                                              font=self.f_s, command=self._set_preset)
@@ -705,7 +771,6 @@ class App(ctk.CTk):
         self._switch(c, "Nhấn Enter ở cuối", "trailing_enter", last=True)
 
         c = card("🛡  An toàn & hệ thống")
-        self._switch(c, "Tự tạm tắt bộ gõ tiếng Việt", "auto_ime")
         self._switch(c, "Tự tắt Caps Lock khi gõ", "auto_caps")
         self._switch(c, "Dừng nếu cửa sổ đích mất focus", "focus_guard")
         self._switch(c, "Phím tắt toàn cục", "hotkey_enabled", cmd=self._apply_hotkey)
@@ -717,10 +782,7 @@ class App(ctk.CTk):
         self.hk_menu.set(self.cfg["hotkey"] if self.cfg["hotkey"] in HOTKEY_PRESETS else "Ctrl+Alt+V")
         self.hk_menu.pack(side="right")
         ctk.CTkLabel(c, text="Đứng trong cửa sổ VNC, bấm tổ hợp phím\nđể gõ ngay nội dung trong editor.",
-                     font=self.f_s, text_color=MUTED, justify="left", anchor="w").pack(fill="x", padx=14)
-        ctk.CTkButton(c, text="🔍  Kiểm tra bộ gõ", height=30, font=self.f_s, fg_color="transparent",
-                      border_width=1, border_color=("gray70", "gray30"), text_color=("gray15", "gray90"),
-                      hover_color=("gray88", "gray25"), command=self._check_ime).pack(fill="x", padx=14, pady=(10, 14))
+                     font=self.f_s, text_color=MUTED, justify="left", anchor="w").pack(fill="x", padx=14, pady=(0, 14))
 
     def _build_actionbar(self):
         bar = ctk.CTkFrame(self, fg_color=CARD, corner_radius=0, height=86, border_width=0)
@@ -1047,11 +1109,17 @@ class App(ctk.CTk):
         if not (self.worker and self.worker.is_alive()):
             if self.ime.available:
                 names = self.ime.running_names()
-                if self.ime.suspended and not names:
+                self.btn_ime_on.configure(state="normal" if self.ime.suspended else "disabled")
+                if self.ime.manual_hold and not names:
+                    sn = ", ".join(sorted({it["name"] for it in self.ime.suspended}))
+                    self.ime_chip.configure(text=f"● {sn}: đang tắt (thủ công)", text_color=ACCENT)
+                elif self.ime.suspended and not names:
                     sn = ", ".join(sorted({it["name"] for it in self.ime.suspended}))
                     self.ime_chip.configure(text=f"● {sn}: sẽ bật lại sau giây lát", text_color=WARN)
-                elif names and self.cfg["auto_ime"]:
+                elif names and self.cfg["ime_mode"] == "auto":
                     self.ime_chip.configure(text=f"● {', '.join(names)}: tự tắt khi gõ", text_color=WARN)
+                elif names and self.cfg["ime_mode"] == "manual":
+                    self.ime_chip.configure(text=f"● {', '.join(names)} đang chạy — nhớ để chế độ E", text_color=WARN)
                 elif names:
                     self.ime_chip.configure(text=f"● {', '.join(names)} đang bật!", text_color=ERR)
                 else:
@@ -1064,10 +1132,10 @@ class App(ctk.CTk):
         self.after(3000, self._poll)
 
     # ================================================================== IME probe
-    def _check_ime(self):
-        if not win.ok:
-            messagebox.showinfo(APP_NAME, "Tính năng này chỉ chạy trên Windows.")
-            return
+    def _probe(self, done):
+        """Gõ thử “aa a6” vào ô ẩn của chính app. done(chuỗi_nhận_được) — “aa a6” nghĩa là sạch.
+        Phải gọi khi app đang được focus (thread giao diện)."""
+        old = win.own_layout(win.us_hkl)          # tránh báo nhầm do layout Telex của Windows
         top = tk.Toplevel(self)
         top.overrideredirect(True)
         top.attributes("-alpha", 0.02)
@@ -1076,37 +1144,107 @@ class App(ctk.CTk):
         e.pack(fill="both", expand=True)
         top.lift()
         e.focus_force()
-        self._status("Đang kiểm tra bộ gõ…", "run")
+
+        skipped = []
 
         def send():
-            seq = []
+            if not win.is_own(win.foreground()):       # không có focus -> không gõ thử (tránh gõ nhầm vào VNC)
+                skipped.append(1)
+                return
             for ch in "aa a6 ":
-                seq += win.char_seq(ch) or []
-            for i in range(0, len(seq), 2):
-                win.send(seq[i:i + 2])
+                win.send(win.char_seq(ch) or [])
                 time.sleep(0.02)
 
         def read():
             v = e.get().strip()
             top.destroy()
+            win.own_layout(old)
+            done(None if skipped else v)
+
+        self.after(200, lambda: (threading.Thread(target=send, daemon=True).start(), self.after(550, read)))
+
+    def _probe_sync(self, timeout=4):
+        """Gọi từ worker thread: chờ kết quả _probe. None nếu quá thời gian."""
+        evt, box = threading.Event(), []
+        self.post(self._probe, lambda v: (box.append(v), evt.set()))
+        evt.wait(timeout)
+        return box[0] if box else None
+
+    def _check_ime(self):
+        if not win.ok:
+            messagebox.showinfo(APP_NAME, "Tính năng này chỉ chạy trên Windows.")
+            return
+        self._status("Đang kiểm tra bộ gõ…", "run")
+
+        def done(v):
             names = self.ime.running_names()
+            mode = self.cfg["ime_mode"]
+            if v is None:
+                self._status("Không kiểm tra được — hãy để cửa sổ AutoTyper ở trên cùng rồi thử lại.", "warn")
+                return
             if v == "aa a6":
                 self._status("Bộ gõ không can thiệp ✓", "ok")
-                messagebox.showinfo(APP_NAME, "✓ Phím giả lập không bị bộ gõ can thiệp (đang ở chế độ E).\n\n"
-                                    + (f"Đang chạy: {', '.join(names)} — vẫn sẽ được tạm tắt khi gõ nếu bật tuỳ chọn."
-                                       if names else ""))
+                messagebox.showinfo(APP_NAME, "✓ Phím giả lập không bị bộ gõ đổi.\n\n"
+                                    + (f"Đang chạy: {', '.join(names)} (đang ở chế độ E)." if names else ""))
+                return
+            self._status("Bộ gõ đang can thiệp!", "warn")
+            tip = {"auto": "Chế độ Tự động sẽ tắt nó khi gõ ✓",
+                   "manual": "Bấm “⏻ Tắt bộ gõ” hoặc chuyển sang chế độ E trước khi gõ.",
+                   "off": "Hãy chọn chế độ Tự động hoặc Thủ công."}[mode]
+            if names:
+                messagebox.showwarning(APP_NAME, f"⚠ Bộ gõ đang đổi phím: “aa a6” → “{v}”.\n\n"
+                                       f"Phát hiện: {', '.join(names)}.\n{tip}")
             else:
-                self._status("Bộ gõ đang can thiệp!", "warn")
-                if names:
-                    messagebox.showwarning(APP_NAME, f"⚠ Bộ gõ đang đổi phím: “aa a6” → “{v}”.\n\n"
-                                           f"Phát hiện {', '.join(names)}. "
-                                           + ("App sẽ tự tạm tắt khi gõ ✓" if self.cfg["auto_ime"]
-                                              else "Hãy bật “Tự tạm tắt bộ gõ tiếng Việt”."))
-                else:
-                    messagebox.showwarning(APP_NAME, f"⚠ Bộ gõ đang đổi phím: “aa a6” → “{v}”,\n"
-                                           "nhưng không nhận diện được tên bộ gõ.\nHãy chuyển nó sang chế độ E thủ công.")
+                messagebox.showwarning(APP_NAME, f"⚠ Bộ gõ đang đổi phím: “aa a6” → “{v}”,\n"
+                                       "nhưng không nhận diện được tên bộ gõ.\n"
+                                       "Hãy chuyển nó sang chế độ E (hoặc thoát hẳn) rồi gõ lại.")
 
-        self.after(200, lambda: (threading.Thread(target=send, daemon=True).start(), self.after(500, read)))
+        self._probe(done)
+
+    # ================================================================== manual IME
+    def _set_ime_mode(self, label):
+        mode = IME_MODES[label]
+        self.cfg["ime_mode"] = mode
+        self.cfg["auto_ime"] = mode == "auto"
+        self.ime_help.configure(text=IME_MODE_HELP[mode])
+
+    def _manual_ime_off(self):
+        if not self.ime.available:
+            messagebox.showinfo(APP_NAME, "Tính năng này chỉ chạy trên Windows (cần psutil).")
+            return
+        if self.worker and self.worker.is_alive():
+            return
+        self._status("Đang tắt bộ gõ…", "run")
+
+        def job():
+            names = self.ime.running_names()
+            self.ime.cancel_restore()
+            denied = self.ime.suspend()
+            if not denied and self.ime.suspended:
+                self.ime.manual_hold = True
+            self.post(self._after_manual_off, names, denied)
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def _after_manual_off(self, names, denied):
+        if denied:
+            self._status("Không tắt được bộ gõ.", "err")
+            self._ime_denied(denied)
+        elif names:
+            self._status(f"Đã tắt {', '.join(names)} — giữ tắt đến khi bấm “Bật lại”.", "ok")
+        elif self.ime.suspended:
+            self._status("Bộ gõ đang được tắt sẵn — giữ tắt đến khi bấm “Bật lại”.", "ok")
+        else:
+            self._status("Không có bộ gõ nào (UniKey/EVKey/OpenKey…) đang chạy.", "info")
+        self.btn_ime_on.configure(state="normal" if self.ime.suspended else "disabled")
+
+    def _manual_ime_on(self):
+        if self.worker and self.worker.is_alive():
+            return
+        self.ime.cancel_restore()
+        names = self.ime.restore()
+        self._status(f"Đã bật lại {', '.join(names)}." if names else "Bộ gõ đã chạy sẵn.", "ok")
+        self.btn_ime_on.configure(state="disabled")
 
     # ================================================================== typing control
     def _opts(self):
@@ -1188,13 +1326,14 @@ class App(ctk.CTk):
         total, typed, reason, err = len(text), 0, "done", ""
         ime_off = caps_off = esc_reg = timer = use_ime = False
         ime_lines, ime_fail = [], []
+        layout_changed = None
         w_stop, w_busy = threading.Event(), threading.Event()
         watcher = None
         st = lambda m, lv="run": self.post(self._status, m, lv)
         try:
             # 1) tạm tắt bộ gõ
-            use_ime = opt["auto_ime"] and self.ime.available
-            if use_ime:
+            mode = opt["ime_mode"]
+            if mode == "auto" and self.ime.available:
                 self.ime.cancel_restore()          # lượt trước chưa kịp bật lại -> giữ tắt luôn
                 if self.ime.running():
                     st("Đang tạm tắt bộ gõ tiếng Việt…")
@@ -1205,6 +1344,17 @@ class App(ctk.CTk):
                         return
                     time.sleep(0.3)
                 ime_off = bool(self.ime.suspended)
+            elif mode == "manual":
+                self.ime.cancel_restore()
+            # watchdog: chế độ Tự động, hoặc Thủ công khi người dùng đã bấm "Tắt bộ gõ"
+            use_ime = self.ime.available and (mode == "auto" or (mode == "manual" and self.ime.manual_hold))
+            # 1b) gõ thử vào chính app: phím còn bị đổi thì KHÔNG gõ (chỉ khi bấm nút trong app)
+            if mode != "off" and not from_hotkey:
+                st("Đang kiểm tra bộ gõ…")
+                v = self._probe_sync()
+                if v is not None and v != "aa a6":
+                    reason, err = "ime_active", v
+                    return
             # 2) xác định cửa sổ đích
             if target:
                 if not win.is_window(target):
@@ -1224,6 +1374,13 @@ class App(ctk.CTk):
                 if win.is_own(target):
                     raise RuntimeError("Cửa sổ đang được chọn là chính AutoTyper.\n"
                                        "Trong lúc đếm ngược, hãy click vào cửa sổ VNC.")
+            # 2b) ép cửa sổ đích dùng bàn phím English (US) -> chặn Telex của Windows
+            if mode != "off" and win.us_hkl:
+                old_hkl = win.get_layout(target)
+                if old_hkl and old_hkl != win.us_hkl:
+                    win.set_layout(target, win.us_hkl)
+                    layout_changed = (target, old_hkl)
+                    time.sleep(0.12)
             # 3) chờ nhả phím bổ trợ, xử lý Caps Lock, đăng ký Esc
             t_end = time.time() + 5
             while win.modifiers_down() and time.time() < t_end:
@@ -1295,7 +1452,10 @@ class App(ctk.CTk):
                 win.tap(VK_CAPITAL)
             if esc_reg:
                 self.hotkeys.unregister(HK_ESC)
-            if ime_off or self.ime.suspended:
+            if layout_changed:
+                time.sleep(0.3)                    # chờ VNC xử lý hết phím đã gửi rồi mới trả layout
+                win.set_layout(*layout_changed)
+            if (ime_off or self.ime.suspended) and not self.ime.manual_hold and opt["ime_mode"] == "auto":
                 self.ime.schedule_restore(2.5)     # bật lại trễ; lượt gõ mới sẽ huỷ
             self.post(self._on_finish, reason, text, typed, target, err, ime_lines, ime_fail)
 
@@ -1330,6 +1490,18 @@ class App(ctk.CTk):
             self.resume = None
             self._status("Lỗi — đã dừng.", "err")
             messagebox.showerror(APP_NAME, err)
+        elif reason == "ime_active":
+            self.resume = None
+            names = self.ime.running_names()
+            self._status("Chưa gõ: bộ gõ vẫn đang đổi phím.", "err")
+            tip = ("Bấm “⏻ Tắt bộ gõ” (khung Bộ gõ tiếng Việt), hoặc chuyển bộ gõ sang chế độ E\n"
+                   "(UniKey: Ctrl+Shift / Alt+Z), rồi bấm Gõ lại.")
+            self.after(100, lambda: messagebox.showwarning(
+                APP_NAME, f"Chưa gõ gì cả, để tránh ra ký tự sai.\n\n"
+                          f"Gõ thử “aa a6” → nhận được “{err}”: bộ gõ vẫn đang can thiệp.\n"
+                          + (f"Đang chạy: {', '.join(names)}\n\n" if names
+                             else "Không nhận diện được tên bộ gõ (có thể là bộ gõ khác hoặc Telex của Windows).\n\n")
+                          + tip))
         elif reason == "ime":
             self.resume = (text[typed:], target) if typed < total else None
             self._status(f"Đã dừng tại {typed:,}/{total:,}: {', '.join(ime_fail)} bật lại với quyền Admin.", "err")

@@ -27,7 +27,7 @@ Khi làm việc trên server qua TigerVNC (ví dụ chạy ICC2 / Innovus / Genu
 | | |
 |---|---|
 | ⌨️ **Engine SendInput** | Gõ bằng Win32 `SendInput`, tự xử lý Shift, gõ đúng `[ ] { } $ " \|` … |
-| 🇻🇳 **Tự tắt bộ gõ tiếng Việt** | Tạm đóng UniKey / EVKey / OpenKey / GoTiengViet khi gõ rồi tự mở lại, tránh lỗi `[`→`ư`, `core`→`cỏ` |
+| 🇻🇳 **Xử lý bộ gõ tiếng Việt** | 3 chế độ: **Tự động** (tắt UniKey/EVKey/OpenKey khi gõ rồi bật lại) · **Thủ công** (nút ⏻ Tắt / ↺ Bật lại) · **Bỏ qua**. Gõ thử trước khi gõ thật, phím còn bị đổi thì không gõ. Ép cửa sổ VNC dùng bàn phím English để chặn cả Telex của Windows |
 | 🎯 **Chọn cửa sổ đích** | Tự tìm cửa sổ TigerVNC, tự chuyển sang đó để gõ, hoặc dùng chế độ đếm ngược |
 | ⚡ **Phím tắt toàn cục** | Đang ở trong VNC, bấm `Ctrl+Alt+V` để gõ ngay nội dung trong editor |
 | 🛡️ **An toàn** | `Esc` để dừng · rê chuột lên góc trên‑trái để dừng khẩn · tự dừng nếu cửa sổ đích mất focus · **Gõ tiếp** từ chỗ dừng · tự xử lý Caps Lock |
@@ -78,6 +78,11 @@ git push origin v2.0
 ```
 
 ## Nhật ký thay đổi
+
+**v2.2**
+- Thêm chế độ xử lý bộ gõ **Thủ công**: nút ⏻ Tắt bộ gõ / ↺ Bật lại, giữ tắt suốt phiên làm việc.
+- Gõ thử “aa a6” trước mỗi lượt gõ: nếu phím vẫn bị đổi thì **không gõ** và hướng dẫn cách xử lý, thay vì gõ ra ký tự sai.
+- Ép cửa sổ VNC dùng bàn phím English (US) trong lúc gõ, chặn bộ gõ Telex có sẵn của Windows và layout Vietnamese.
 
 **v2.1**
 - Sửa lỗi UniKey tự bật lên giữa lúc gõ làm sai ký tự: bộ gõ được bật lại trễ 2.5 s và không bật lại nếu có lượt gõ mới ngay sau.
